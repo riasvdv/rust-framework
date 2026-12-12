@@ -1813,6 +1813,38 @@ slug: String,
 
 Like most built-in rules, a custom rule skips missing fields, blank strings, and `null` on nullable fields. To check those values too, return `true` from the rule's `implicit` method.
 
+<a name="deserializing-field-values"></a>
+#### Deserializing field values
+
+If your rule compares several values in an object, you may use `deserialize` to read the object as a struct. For example, a price range may arrive as numbers in JSON or as text from a form. Laravel accepts both when decoding the minimum and maximum as integers:
+
+```rust
+#[derive(Deserialize)]
+struct Range {
+    min: u32,
+    max: u32,
+}
+
+struct Ordered;
+
+impl ValidationRule for Ordered {
+    async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
+        let Some(value) = field.value else {
+            return Ok(());
+        };
+
+        let range = value.deserialize::<Range>()
+            .map_err(|_| field.reject("Enter two whole numbers."))?;
+
+        if range.min > range.max {
+            return Err(field.reject("The minimum exceeds the maximum."));
+        }
+
+        Ok(())
+    }
+}
+```
+
 <a name="async-rules"></a>
 ### Asynchronous checks
 

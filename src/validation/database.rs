@@ -329,7 +329,7 @@ impl Lookup {
             connection,
             filters: Vec::new(),
             route_filters: Vec::new(),
-            bind: |value| crate::validation::typed::deserialize_value::<T>(value).map(Into::into),
+            bind: |value| value.deserialize::<T>().map(Into::into),
             declared: Location::caller(),
             message: None,
         }

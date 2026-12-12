@@ -629,6 +629,27 @@ impl<M> Builder<M> {
         self
     }
 
+    /// Remove the limit, so that the query returns every row after its offset, if it has one.
+    /// [`without_offset`](Self::without_offset) removes the offset. A later `limit` call sets a
+    /// new limit.
+    ///
+    /// ```
+    /// use laravel::db;
+    ///
+    /// let first_page = db::table("posts").order_by("id").for_page(1, 15);
+    /// let every_post = first_page.without_limit().without_offset();
+    /// ```
+    pub const fn without_limit(mut self) -> Self {
+        self.select.limit = None;
+        self
+    }
+
+    /// Remove the offset, so that the query starts at the first row again.
+    pub const fn without_offset(mut self) -> Self {
+        self.select.offset = None;
+        self
+    }
+
     /// Return page `page`, with `per_page` rows on each page. Pages start at 1, and page 0 returns
     /// the same rows as page 1.
     pub const fn for_page(self, page: u64, per_page: u64) -> Self {

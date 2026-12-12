@@ -484,6 +484,32 @@ fn offsets_without_limits_and_pages_compile_for_sqlite() {
     );
 }
 
+#[test]
+fn limits_and_offsets_can_be_removed() {
+    let page = || sqlite().table("users").order_by("id").for_page(3, 15);
+
+    assert_sql(
+        &page().without_limit(),
+        r#"select * from `users` order by `id` asc limit -1 offset 30"#,
+        &[],
+    );
+    assert_sql(
+        &page().without_offset(),
+        r#"select * from `users` order by `id` asc limit 15"#,
+        &[],
+    );
+    assert_sql(
+        &page().without_limit().without_offset(),
+        r#"select * from `users` order by `id` asc"#,
+        &[],
+    );
+    assert_sql(
+        &page().without_limit().limit(5),
+        r#"select * from `users` order by `id` asc limit 5 offset 30"#,
+        &[],
+    );
+}
+
 #[cfg(all(feature = "database-postgres", feature = "database-mysql"))]
 #[test]
 fn offsets_without_limits_follow_each_dialect() {

@@ -2144,11 +2144,10 @@ impl Plan<'_> {
 
     /// Prepares `query` to aggregate its related rows, dropping ordering, limit, and offset.
     fn aggregate_query(&self, query: Builder) -> Builder {
-        let mut related = self.joined(query, self.intermediate());
-        related.select.order_by.clear();
-        related.select.limit = None;
-        related.select.offset = None;
-        related
+        self.joined(query, self.intermediate())
+            .unordered()
+            .without_limit()
+            .without_offset()
     }
 
     /// Returns `related` reduced to `aggregate` over the rows of the one parent that a caller
