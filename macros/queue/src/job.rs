@@ -12,6 +12,7 @@ use crate::syntax;
 pub(crate) struct Options {
     name: Option<syn::LitStr>,
     setters: Vec<TokenStream>,
+    unique: bool,
     pub(crate) debounce_for: bool,
 }
 
@@ -29,7 +30,7 @@ pub(crate) const NAMES: [&str; 9] = [
 ];
 
 const OPTIONS: &str = "`name`, `queue`, `tries`, `max_errors`, `backoff`, `timeout`, `retry_for`, `debounce_for`, \
-     `max_wait` or `fail_when_missing_models`";
+     `max_wait`, `unique`, `unique_for` or `fail_when_missing_models`";
 
 impl Parse for Options {
     fn parse(input: ParseStream) -> syn::Result<Self> {
@@ -37,17 +38,30 @@ impl Parse for Options {
         let mut seen = Vec::new();
         let mut max_wait = None;
         for option in Punctuated::<Meta, Token![,]>::parse_terminated(input)? {
-            if let Meta::Path(path) = &option
-                && path.is_ident("fail_when_missing_models")
-            {
-                if seen.iter().any(|key| key == "fail_when_missing_models") {
+            let key = option.path().get_ident().map(ToString::to_string).unwrap_or_default();
+            if seen.contains(&key) {
+                return Err(syn::Error::new_spanned(
+                    option.path(),
+                    format!("`{key}` is given twice"),
+                ));
+            }
+            if matches!(key.as_str(), "unique" | "unique_for") {
+                if options.unique {
                     return Err(syn::Error::new_spanned(
-                        path,
-                        "`fail_when_missing_models` is given twice",
+                        option,
+                        "choose either `unique` or `unique_for`",
                     ));
                 }
+                options.unique = true;
+            }
+            if matches!(option, Meta::Path(_)) && key == "unique" {
+                options.setters.push(quote!(.unique()));
+                seen.push(key);
+                continue;
+            }
+            if matches!(option, Meta::Path(_)) && key == "fail_when_missing_models" {
                 options.setters.push(quote!(.fail_when_missing_models()));
-                seen.push("fail_when_missing_models".to_owned());
+                seen.push(key);
                 continue;
             }
             let Meta::NameValue(option) = option else {
@@ -56,10 +70,6 @@ impl Parse for Options {
                     format!("expected an option such as `tries = 3`: {OPTIONS}"),
                 ));
             };
-            let key = option.path.get_ident().map(ToString::to_string).unwrap_or_default();
-            if seen.contains(&key) {
-                return Err(syn::Error::new_spanned(&option.path, format!("`{key}` is given twice")));
-            }
             let value = &option.value;
             match key.as_str() {
                 "name" => options.name = Some(syntax::string(value, "name")?),
@@ -86,6 +96,7 @@ impl Parse for Options {
                 }
                 "timeout" => options.setters.push(quote_spanned!(value.span()=> .timeout(#value))),
                 "retry_for" => options.setters.push(quote_spanned!(value.span()=> .retry_for(#value))),
+                "unique_for" => options.setters.push(quote_spanned!(value.span()=> .unique_for(#value))),
                 "debounce_for" => {
                     options.debounce_for = true;
                     options
@@ -104,6 +115,9 @@ impl Parse for Options {
                 }
             }
             seen.push(key);
+        }
+        if options.unique && options.debounce_for {
+            return Err(input.error("choose either a unique job or `debounce_for`, which keeps the latest dispatch"));
         }
         if let Some(max_wait) = max_wait.filter(|_| !options.debounce_for) {
             return Err(syn::Error::new(
@@ -192,7 +206,20 @@ pub(crate) fn expand(options: Options, implementation: ItemImpl) -> syn::Result<
         })
         .transpose()?;
     let middleware = middleware(ty, &implementation)?;
-    let debounce_id = debounce_id(ty, &implementation, &options)?;
+    let debounce_id = dispatch_id(
+        ty,
+        &implementation,
+        "debounce_id",
+        options.debounce_for,
+        "`debounce_for`",
+    )?;
+    let unique_id = dispatch_id(
+        ty,
+        &implementation,
+        "unique_id",
+        options.unique,
+        "`unique` or `unique_for`",
+    )?;
 
     let items = options.items(ident);
 
@@ -205,6 +232,7 @@ pub(crate) fn expand(options: Options, implementation: ItemImpl) -> syn::Result<
             #middleware
 
             #debounce_id
+            #unique_id
 
             async fn handle(self, __laravel_attempt: &::laravel::queue::Attempt) -> ::laravel::Result<()> {
                 #handle
@@ -253,23 +281,29 @@ fn middleware(ty: &Type, implementation: &ItemImpl) -> syn::Result<Option<TokenS
     }))
 }
 
-fn debounce_id(ty: &Type, implementation: &ItemImpl, options: &Options) -> syn::Result<Option<TokenStream>> {
-    let method = borrowing_method(implementation, "debounce_id")?;
-    if let Some(method) = method.filter(|_| !options.debounce_for) {
-        return Err(syn::Error::new_spanned(
-            &method.sig.ident,
-            "`debounce_id` tells a debounced job's dispatches apart: add `debounce_for` to `#[job(..)]`",
-        ));
-    }
-    let Some(method) = method else {
+fn dispatch_id(
+    ty: &Type,
+    implementation: &ItemImpl,
+    name: &str,
+    enabled: bool,
+    option: &str,
+) -> syn::Result<Option<TokenStream>> {
+    let Some(method) = borrowing_method(implementation, name)? else {
         return Ok(None);
     };
+    let ident = &method.sig.ident;
+    if !enabled {
+        return Err(syn::Error::new_spanned(
+            ident,
+            format!("to use `{name}`, add {option} to `#[job(..)]`"),
+        ));
+    }
     let output = syntax::output_span(&method.sig);
     let id = quote_spanned! {output=> ::std::string::ToString::to_string(&__laravel_id)};
 
     Ok(Some(quote! {
-        fn debounce_id(&self) -> ::std::string::String {
-            let __laravel_id = <#ty>::debounce_id(self);
+        fn #ident(&self) -> ::std::string::String {
+            let __laravel_id = <#ty>::#ident(self);
             #id
         }
     }))
@@ -394,6 +428,16 @@ mod tests {
                 "max_wait = 2.minutes()",
                 "impl Example { async fn handle(self) {} }",
                 "add `debounce_for`",
+            ),
+            (
+                "unique, debounce_for = 1.minutes()",
+                "impl Example { async fn handle(self) {} }",
+                "choose either",
+            ),
+            (
+                "",
+                "impl Example { async fn handle(self) {} fn unique_id(&self) -> i64 { 1 } }",
+                "add `unique` or `unique_for`",
             ),
             (
                 "",

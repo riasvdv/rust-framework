@@ -171,6 +171,12 @@ async fn requeue(manager: &QueueManager, connection: &str, queue: &str, payload:
     payload.dispatched_at = unix_now();
     payload.deduplication_id = None;
 
+    if !payload.acquire_unique().await? {
+        return Err(crate::error::fail(format!(
+            "another dispatch of `{}` holds its unique lock",
+            payload.job
+        )));
+    }
     manager.push(connection, queue, &payload, Duration::ZERO).await
 }
 

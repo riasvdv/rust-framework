@@ -332,7 +332,9 @@ impl Run<'_> {
     }
 
     async fn delete(&self, outcome: JobOutcome) -> Result<JobOutcome> {
-        self.worker.finish(self.job.delete().instrument(untraced()).await?);
+        if self.worker.finish(self.job.delete().instrument(untraced()).await?) {
+            self.payload.release_unique().instrument(untraced()).await;
+        }
 
         Ok(outcome)
     }
@@ -371,6 +373,7 @@ impl Run<'_> {
             }
             Failed::Kept => {}
         }
+        payload.release_unique().instrument(untraced()).await;
         if tokio::time::timeout(self.timeout, payload.run_failed_hook(place, error, context))
             .await
             .is_err()

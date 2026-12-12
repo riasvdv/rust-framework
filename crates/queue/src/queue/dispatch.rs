@@ -154,11 +154,15 @@ pub(super) fn send(
 ) -> BoxFuture<'static, Result<()>> {
     let push = move || async move {
         let (delay, claim) = debounce::claim(&mut payload, delay).await?;
+        let inline = manager.runs_inline(&connection)?;
+        if !payload.acquire_unique().await? {
+            return Ok(());
+        }
         if manager.fakes.record(&payload, &connection, &queue, delay) {
             return Ok(());
         }
-        // The sync connection runs every dispatch, so a concurrent dispatch mustn't replace this one...
-        if manager.runs_inline(&connection)? {
+        // A concurrent dispatch mustn't replace a debounced job running inline...
+        if inline {
             payload.debounce_id = None;
         }
 
@@ -305,7 +309,7 @@ async fn send_bulk(manager: Inject<QueueManager>, payloads: Vec<(Payload, String
     let mut target: Option<(String, String)> = None;
     let mut group = Vec::new();
     for (payload, connection, queue) in payloads {
-        let alone = payload.debounce_id.is_some() || manager.runs_inline(&connection)?;
+        let alone = payload.unique.is_some() || payload.debounce_id.is_some() || manager.runs_inline(&connection)?;
         if alone {
             flush(&manager, target.take(), &mut group).await?;
             send(manager.clone(), payload, connection, queue, None).await?;

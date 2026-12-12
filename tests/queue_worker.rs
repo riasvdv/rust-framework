@@ -689,6 +689,160 @@ async fn database_contracts(url: String) {
 mod sqlite {
     use super::*;
 
+    #[derive(Queueable)]
+    struct CollectGarbage;
+
+    #[job(unique, tries = 2)]
+    impl CollectGarbage {
+        async fn handle(self, records: Inject<Records>, attempt: &Attempt) -> laravel::Result<()> {
+            if attempt.number() == 1 {
+                attempt.release(30.seconds());
+                return Ok(());
+            }
+            // A dispatch during processing must still see the lock.
+            CollectGarbage.dispatch().await?;
+            records.push("collected");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unique_dispatches_share_a_lock_across_processes() {
+        const URL: &str = "LARAVEL_TEST_UNIQUE_QUEUE_URL";
+        if let Ok(url) = std::env::var(URL) {
+            let app = Application::configure()
+                .replace_env(Env::default())
+                .with_config(move |config, _| {
+                    config.cache.default = "database".into();
+                    config.queue.default = "database".into();
+                    config.database.default = "primary".into();
+                    config.database.add_connection("primary", ConnectionConfig::new(url));
+                })
+                .create();
+            app.travel_to(Timestamp::from_second(NOW).unwrap());
+            dispatch(&app, CollectGarbage).await;
+            return;
+        }
+
+        let (_directory, url) = sqlite("queue-unique");
+        let app = application_with(url.clone(), |config| config.cache.default = "database".into()).await;
+        statement(
+            &app,
+            "CREATE TABLE cache_locks (key TEXT PRIMARY KEY, owner TEXT, expiration TIMESTAMP)",
+        )
+        .await;
+        statement(
+            &app,
+            "CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT, expiration TIMESTAMP)",
+        )
+        .await;
+        let spawn = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "queue_worker::sqlite::unique_dispatches_share_a_lock_across_processes",
+                ])
+                .env(URL, &url)
+                .spawn()
+                .unwrap()
+        };
+        for mut child in [spawn(), spawn()] {
+            assert!(child.wait().unwrap().success());
+        }
+        assert_eq!(rows(&app).await.len(), 1);
+        work(&app, "--max-jobs=1").await.assert_successful();
+        dispatch(&app, CollectGarbage).await;
+        assert_eq!(rows(&app).await, [row("default", 1, 30)]);
+        app.travel(30.seconds());
+        work(&app, "--max-jobs=1").await.assert_successful();
+        assert_eq!(records(&app).await, ["collected"]);
+        assert!(rows(&app).await.is_empty());
+        dispatch(&app, CollectGarbage).await;
+        assert_eq!(rows(&app).await.len(), 1);
+    }
+
+    #[derive(Queueable)]
+    struct Index(u32, u32);
+
+    #[job(unique_for = 1.hours(), tries = 2, backoff = 10.seconds())]
+    impl Index {
+        fn unique_id(&self) -> u32 {
+            self.0
+        }
+
+        async fn handle(self, attempt: &Attempt, records: Inject<Records>) -> laravel::Result<()> {
+            records.push(format!("{}:{}", self.0, attempt.number()));
+            if attempt.number() <= self.1 {
+                return Err(laravel::abort_with(500, "index unavailable"));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unique_jobs_keep_their_locks_during_backoff_and_release_them_on_success_or_failure() {
+        let (_directory, url) = sqlite("queue-unique-retry");
+        let app = application(url).await;
+        dispatch(&app, Index(1, 1)).await;
+        let failed_id = dispatch(&app, Index(2, 2)).await;
+        work(&app, "").await.assert_successful();
+        app.scope(async || laravel::queue::bulk([Index(1, 0), Index(2, 0)]).await)
+            .await
+            .unwrap();
+        assert_eq!(rows(&app).await, [row("default", 1, 10), row("default", 1, 10)]);
+
+        app.travel(10.seconds());
+        work(&app, "").await;
+        assert_eq!(records(&app).await, ["1:1", "2:1", "1:2", "2:2"]);
+        assert_eq!(failed(&app).await[0].job_id, failed_id.to_string());
+        dispatch(&app, Index(1, 0)).await;
+        dispatch(&app, Index(2, 0)).await;
+        assert_eq!(rows(&app).await.len(), 2);
+
+        let retry = format!("queue:retry {failed_id}");
+        app.command(&retry).await.assert_failed();
+        assert_eq!(failed(&app).await.len(), 1);
+        work(&app, "").await.assert_successful();
+        app.command(&retry).await.assert_successful();
+        dispatch(&app, Index(2, 0)).await;
+        assert_eq!(rows(&app).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn finishing_after_expiry_does_not_unlock_the_newer_dispatch() {
+        let (_directory, url) = sqlite("queue-unique-expiry");
+        let app = application(url).await;
+        dispatch(&app, Index(1, 0)).await;
+        app.travel(3599.seconds());
+        dispatch(&app, Index(1, 0)).await;
+        assert_eq!(rows(&app).await.len(), 1);
+        app.travel(1.seconds());
+        dispatch(&app, Index(1, 0)).await;
+        assert_eq!(rows(&app).await.len(), 2);
+        work(&app, "--max-jobs=1").await.assert_successful();
+        dispatch(&app, Index(1, 0)).await;
+        assert_eq!(rows(&app).await, [row("default", 0, 3600)]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_push_leaves_the_unique_job_free_to_dispatch() {
+        let (_directory, url) = sqlite("queue-unique-refused");
+        let app = application_with(url, |config| {
+            config.queue.add_connection(
+                "broken",
+                laravel::config::queue::DatabaseQueue::new().table("missing_jobs"),
+            );
+        })
+        .await;
+        let error = app
+            .scope(async || Index(1, 0).dispatch().on_connection("broken").await)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("missing_jobs"), "{error}");
+        dispatch(&app, Index(1, 0)).await;
+        assert_eq!(rows(&app).await.len(), 1);
+    }
+
     #[tokio::test]
     async fn workers_take_queues_in_priority_order_and_stop_after_max_jobs() {
         let (_directory, url) = sqlite("queue-priority");

@@ -17,6 +17,7 @@
     - [Database transactions](#database-transactions)
     - [Synchronous dispatching](#synchronous-dispatching)
     - [Dispatching jobs in bulk](#dispatching-jobs-in-bulk)
+    - [Unique jobs](#unique-jobs)
     - [Debounced jobs](#debounced-jobs)
 - [Retries and timeouts](#job-options)
     - [Limiting errors](#limiting-errors)
@@ -545,6 +546,55 @@ queue::bulk(jobs).on_queue("notifications").await?;
 
 `queue::bulk` accepts a single job, an iterator of jobs of the same type, or a tuple of jobs of different types, returning their `JobId`s in order. If pushing fails partway through, earlier jobs in the batch may already be queued. When you need to track a group of jobs together or run callbacks once they complete, use a [job batch](#job-batches) instead.
 
+<a name="unique-jobs"></a>
+### Unique jobs
+
+To keep only one `UpdateSearchIndex` job on the queue at a time, add `unique` to the job's options:
+
+```rust
+use laravel::queue::{Queueable, job};
+
+#[derive(Queueable)]
+pub struct UpdateSearchIndex;
+
+#[job(unique)]
+impl UpdateSearchIndex {
+    async fn handle(self) {
+        // Update the search index...
+    }
+}
+```
+
+While `UpdateSearchIndex` is waiting or running, Laravel ignores further dispatches of the job across all connections and queues. The worker releases the lock when the job finishes or fails for good. If you clear the queue or lose the job, the lock can stay held indefinitely.
+
+To update different products independently, return the product ID from `unique_id`. The ID may be any type that implements `Display`. You can also set `unique_for` to limit how long Laravel holds the lock:
+
+```rust
+use laravel::queue::{Queueable, job};
+
+#[derive(Queueable)]
+pub struct UpdateSearchIndex {
+    pub product_id: i64,
+}
+
+#[job(unique_for = 1.hours())]
+impl UpdateSearchIndex {
+    fn unique_id(&self) -> i64 {
+        self.product_id
+    }
+
+    async fn handle(self) {
+        // Update the product's search index...
+    }
+}
+```
+
+Laravel now ignores dispatches for the same product until the job finishes, fails for good, or an hour passes. The hour includes delays, processing, and waits between attempts. When the lock expires, another job for the same product can enter the queue. The earlier job can still run, but it can't release the newer job's lock.
+
+All dispatchers and workers must use the same default [cache store](cache.md#atomic-locks), such as `database` or `redis`. Laravel takes the lock just before pushing the job, after any database transaction commits. A duplicate dispatch returns its own `JobId` without pushing a job. If the cache can't take locks or the queue refuses the push, dispatch returns an error.
+
+`queue::bulk` checks each job separately. A chained job takes its lock when its turn arrives. Skipping it also skips the rest of its chain. Jobs in [batches](#job-batches) and direct `dispatch_sync` calls bypass uniqueness. To keep the latest dispatch instead of the first, use a [debounced job](#debounced-jobs).
+
 <a name="debounced-jobs"></a>
 ### Debounced jobs
 
@@ -613,6 +663,7 @@ With these options, a failing job waits 10 seconds before its second attempt and
 | `timeout = 2.minutes()` | Maximum duration for a single attempt | 60 seconds |
 | `retry_for = 1.hours()` | Time window after dispatch during which the job may be retried, replacing `tries` | No limit |
 | `max_errors = 3` | Maximum failed attempts before [stopping retries](#limiting-errors) | Governed by `tries` |
+| `unique`, `unique_for` | Ignore duplicate dispatches of [unique jobs](#unique-jobs) | Accept duplicates |
 | `debounce_for`, `max_wait` | Deduplication window for [debounced jobs](#debounced-jobs) | Not debounced |
 | `name = "podcasts.process"` | Stable [job name](#job-names) stored in the queue payload | The type's path |
 | `fail_when_missing_models` | Fails the job when [a model row is missing](#models-in-jobs) | Deletes the job |

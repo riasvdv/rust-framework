@@ -20,6 +20,19 @@ use crate::{Error, Result};
 const VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Unique {
+    pub id: String,
+    pub ttl: Duration,
+    pub owner: Option<String>,
+}
+
+impl Unique {
+    fn key(&self, job: &str) -> String {
+        format!("laravel:unique:{}:{job}:{}", job.len(), self.id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Payload {
     pub(crate) version: u32,
     pub(crate) id: JobId,
@@ -40,6 +53,8 @@ pub struct Payload {
     pub(crate) deduplication_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debounce_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unique: Option<Box<Unique>>,
     #[serde(default, skip_serializing_if = "Chain::is_empty")]
     pub(crate) chain: Chain,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,11 +114,40 @@ impl Payload {
             group: None,
             deduplication_id: None,
             debounce_id: job.debounce_id,
+            unique: job.unique,
             chain: Chain::default(),
             batch: None,
             #[cfg(feature = "opentelemetry")]
             trace: crate::foundation::telemetry::job_trace(&tracing::Span::current()),
             dispatched: job.dispatched,
+        }
+    }
+
+    pub(super) async fn acquire_unique(&mut self) -> Result<bool> {
+        // A batch counts every member, so dropping a duplicate would leave it waiting forever.
+        let (Some(unique), None) = (&mut self.unique, self.batch) else {
+            return Ok(true);
+        };
+        let lock = crate::cache::lock(&unique.key(&self.job), unique.ttl)?;
+        if !lock.acquire().await? {
+            return Ok(false);
+        }
+        unique.owner = Some(lock.owner().to_owned());
+        Ok(true)
+    }
+
+    pub(super) async fn release_unique(&self) {
+        let Some(unique) = &self.unique else { return };
+        let Some(owner) = &unique.owner else { return };
+        let release = async {
+            crate::cache::restore_lock(&unique.key(&self.job), owner)?
+                .release()
+                .await
+        };
+        if let Err(error) = release.await {
+            crate::foundation::telemetry::logging(&error, || {
+                tracing::warn!(target: "laravel::queue", %error, job = %self.job, "Couldn't release a unique job lock");
+            });
         }
     }
 
