@@ -11,17 +11,35 @@ pub(crate) fn expand(options: Options, item: FnOrImpl) -> syn::Result<TokenStrea
     match item {
         FnOrImpl::Fn(function) => expand_function(options, function),
         FnOrImpl::Impl(implementation) if options.name.is_none() && options.rest.is_empty() => {
-            expand_impl(implementation, options.long_running, options.ticks)
+            expand_impl(implementation, options)
         }
         FnOrImpl::Impl(implementation) => Err(syn::Error::new_spanned(
             implementation.impl_token,
-            "`command` on an impl takes only `long_running` and `with_ticks`: name the command with clap's `#[command(name = ..)]` on its struct",
+            "`command` on an impl takes only `long_running`, `with_ticks`, `isolatable`, `isolated`, and `isolated_exit_code`: name the command with clap's `#[command(name = ..)]` on its struct",
         )),
     }
 }
 
-fn expand_impl(implementation: ItemImpl, long_running: bool, ticks: bool) -> syn::Result<TokenStream> {
+fn expand_impl(implementation: ItemImpl, options: Options) -> syn::Result<TokenStream> {
     syntax::inherent_impl(&implementation, "command")?;
+    let long_running = options.long_running;
+    let ticks = options.ticks;
+    let isolation = options.isolation();
+    let has_hook = |name| isolation.is_some() && syntax::method(&implementation, name).is_some();
+    let id = has_hook("isolatable_id").then(|| {
+        quote! {
+            fn isolatable_id(&self) -> ::core::option::Option<::std::string::String> {
+                ::core::option::Option::Some(self.isolatable_id().to_string())
+            }
+        }
+    });
+    let expiry = has_hook("isolation_lock_expires_at").then(|| {
+        quote! {
+            fn isolation_lock_expires_at(&self) -> ::laravel::time::Span {
+                self.isolation_lock_expires_at()
+            }
+        }
+    });
 
     let handler = syntax::consuming_method(&implementation, "handle")?
         .ok_or_else(|| syn::Error::new_spanned(&implementation, "a command requires an async `handle` method"))?;
@@ -62,6 +80,9 @@ fn expand_impl(implementation: ItemImpl, long_running: bool, ticks: bool) -> syn
         impl ::laravel::console::Command for #ty {
             const LONG_RUNNING: bool = #long_running;
             const TICKS: bool = #ticks;
+            #isolation
+            #id
+            #expiry
 
             async fn handle(
                 self,
@@ -75,9 +96,12 @@ fn expand_impl(implementation: ItemImpl, long_running: bool, ticks: bool) -> syn
     })
 }
 
+#[derive(Default)]
 pub(crate) struct Options {
     name: Option<LitStr>,
     long_running: bool,
+    isolate_by_default: Option<bool>,
+    isolated_exit_code: Option<syn::Expr>,
     /// Whether the command runs the application's ticks, which makes it long-running too.
     ticks: bool,
     /// Clap's `#[command(..)]` options.
@@ -98,17 +122,40 @@ impl Parse for Options {
 
         let mut long_running = false;
         let mut ticks = false;
+        let mut isolate_by_default = None;
+        let mut isolated_exit_code = None;
         let mut rest = Vec::new();
         for option in Punctuated::<Meta, Token![,]>::parse_terminated(input)? {
-            match &option {
+            match option {
                 Meta::Path(path) if path.is_ident("long_running") => long_running = true,
                 Meta::Path(path) if path.is_ident("with_ticks") => ticks = true,
+                Meta::Path(path) if path.is_ident("isolatable") || path.is_ident("isolated") => {
+                    if isolate_by_default.replace(path.is_ident("isolated")).is_some() {
+                        return Err(syn::Error::new_spanned(
+                            path,
+                            "choose either `isolatable` or `isolated`",
+                        ));
+                    }
+                }
+                Meta::NameValue(value) if value.path.is_ident("isolated_exit_code") => {
+                    isolated_exit_code = Some(value.value);
+                }
                 _ => rest.push(option),
             }
+        }
+        if let Some(code) = &isolated_exit_code
+            && isolate_by_default.is_none()
+        {
+            return Err(syn::Error::new_spanned(
+                code,
+                "`isolated_exit_code` requires `isolatable` or `isolated`",
+            ));
         }
 
         Ok(Self {
             name,
+            isolate_by_default,
+            isolated_exit_code,
             long_running: long_running || ticks,
             ticks,
             rest,
@@ -117,6 +164,20 @@ impl Parse for Options {
 }
 
 impl Options {
+    fn isolation(&self) -> Option<TokenStream> {
+        let by_default = self.isolate_by_default?;
+        let code = self
+            .isolated_exit_code
+            .as_ref()
+            .map_or_else(|| quote!(0), |code| quote!(#code));
+        Some(quote! {
+            const ISOLATION: ::core::option::Option<::laravel::console::Isolation> = ::core::option::Option::Some(::laravel::console::Isolation {
+                by_default: #by_default,
+                exit_code: #code,
+            });
+        })
+    }
+
     fn names_command(&self) -> bool {
         self.name.is_some()
             || self
@@ -224,6 +285,7 @@ fn expand_function(options: Options, mut function: ItemFn) -> syn::Result<TokenS
     let rest = options.rest.iter();
     let long_running = options.long_running;
     let ticks = options.ticks;
+    let isolation = options.isolation();
     let path = quote!(#module::#name);
 
     function
@@ -262,6 +324,7 @@ fn expand_function(options: Options, mut function: ItemFn) -> syn::Result<TokenS
             impl ::laravel::console::Command for #name {
                 const LONG_RUNNING: bool = #long_running;
                 const TICKS: bool = #ticks;
+                #isolation
 
                 async fn handle(
                     self,
@@ -379,13 +442,13 @@ mod tests {
                 "`&Application`",
             ),
         ] {
-            let error = expand_impl(syn::parse_str(input).unwrap(), false, false).unwrap_err();
+            let error = expand_impl(syn::parse_str(input).unwrap(), Options::default()).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
     }
 
     #[test]
-    fn an_impl_takes_only_long_running() {
+    fn an_impl_rejects_clap_options() {
         let handler = || syn::parse_str("impl Work { async fn handle(self) {} }").unwrap();
 
         for options in ["\"work\"", "name = \"work\"", "long_running, hide = true"] {
@@ -403,7 +466,7 @@ mod tests {
     #[test]
     fn a_dependency_that_cant_be_injected_is_reported_at_its_type() {
         let input = "impl Prune { async fn handle(self, id: i64) {} }";
-        let output = expand_impl(syn::parse_str(input).unwrap(), false, false).unwrap();
+        let output = expand_impl(syn::parse_str(input).unwrap(), Options::default()).unwrap();
 
         assert_eq!(syntax::columns(output, "__Injectable"), [input.find("i64").unwrap()]);
     }

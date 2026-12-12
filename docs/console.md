@@ -5,6 +5,7 @@
     - [Arguments and options](#arguments-and-options)
     - [Exit status](#exit-status)
     - [Command structs](#command-structs)
+    - [Isolatable commands](#isolatable-commands)
 - [Registering commands](#registering-commands)
 - [Writing output](#writing-output)
     - [Styled text](#styled-text)
@@ -203,6 +204,59 @@ impl PublishPost {
 ```
 
 Unlike command functions, command structs must be [registered explicitly](#registering-commands).
+
+<a name="isolatable-commands"></a>
+### Isolatable commands
+
+Add `isolatable` to a command function or a command struct's `impl` to give callers an `--isolated` option. Without the option, the command runs without taking a lock, even if another instance holds one.
+
+```rust
+use laravel::console::command;
+
+#[command("posts:publish", isolatable)]
+async fn publish_posts() {
+    // ...
+}
+```
+
+```shell
+laravel posts:publish --isolated
+laravel posts:publish --isolated=12
+```
+
+If another instance holds the lock, Laravel prints `The [posts:publish] command is already running.` and skips the handler. The first invocation above exits with `0` when skipped, and the second exits with `12`. Set `isolated_exit_code = 1` in the attribute to change the default. An explicit code must be between `0` and `255`.
+
+Use `isolated` instead of `isolatable` to take the lock on every run. By default, the lock covers the command by name, regardless of its arguments. To allow different teams to import at the same time, return the team ID from `isolatable_id`:
+
+```rust
+use laravel::console::clap;
+use laravel::time::{Span, ToSpan};
+
+#[derive(clap::Parser)]
+#[command(name = "users:import")]
+struct ImportUsers {
+    team: u64,
+}
+
+#[laravel::console::command(isolated)]
+impl ImportUsers {
+    fn isolatable_id(&self) -> u64 {
+        self.team
+    }
+
+    fn isolation_lock_expires_at(&self) -> Span {
+        15.minutes()
+    }
+
+    async fn handle(self) {
+        // ...
+    }
+}
+```
+
+Laravel releases the [cache lock](cache.md#atomic-locks) when the handler finishes, even on error. The lock expires after an hour by default, or after 15 minutes in this example. Choose a duration longer than the expected run time, since a new run can start once the lock expires.
+
+For separate processes or servers, configure the same `database` or `redis` store as the default cache on each. The default `memory` store only coordinates runs within one application.
 
 <a name="registering-commands"></a>
 ## Registering commands

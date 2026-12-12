@@ -7,6 +7,7 @@ use laravel::console::{Commands, Console, Signal, clap, command};
 use laravel::container::Inject;
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::MakesConsoleRequests;
+use laravel::time::ToSpan;
 
 #[derive(Default)]
 struct Mailer;
@@ -61,7 +62,7 @@ async fn send_emails(
 }
 
 /// Report whether the queue is healthy.
-#[command("queue:check", hide = true)]
+#[command("queue:check", hide = true, isolatable)]
 async fn check_queue(#[arg(long)] fail: bool) -> u8 {
     u8::from(fail) * 3
 }
@@ -251,6 +252,29 @@ async fn function_commands_return_exit_statuses() {
 
     app.command("queue:check").await.assert_successful();
     app.command("queue:check --fail").await.assert_exit_code(3);
+}
+
+#[tokio::test]
+async fn isolation_is_opt_in_and_only_changes_the_exit_code_on_contention() -> laravel::Result<()> {
+    let app = configure().create();
+    app.scope(async || {
+        let key = format!("framework{}command-queue:check", std::path::MAIN_SEPARATOR);
+        let lock = laravel::cache::lock(&key, 1.hour())?;
+        assert!(lock.acquire().await?);
+        app.command("queue:check --fail").await.assert_exit_code(3);
+        let skipped = app.command("queue:check --isolated --fail").await;
+        skipped.assert_successful();
+        assert_eq!(skipped.output(), "The [queue:check] command is already running.\n");
+        app.command("queue:check --isolated=12").await.assert_exit_code(12);
+        assert!(lock.release().await?);
+        app.command("queue:check --isolated=12 --fail")
+            .await
+            .assert_exit_code(3);
+        assert!(!lock.is_locked().await?);
+        app.command("queue:list --isolated").await.assert_exit_code(2);
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

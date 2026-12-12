@@ -8,6 +8,8 @@ use laravel::console::{Console, clap};
 use laravel::container::{Inject, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::testing::MakesConsoleRequests;
+use laravel::time::{Span, ToSpan};
+use tokio::sync::Notify;
 
 use crate::support::failure;
 
@@ -1189,6 +1191,94 @@ fn an_invalid_command_definition_prints_no_panic_report() {
 
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+}
+
+#[derive(Default)]
+struct ImportGate {
+    started: Notify,
+    finish: Notify,
+}
+
+#[derive(clap::Parser)]
+#[command(name = "users:import", alias = "import")]
+struct Import {
+    team: u64,
+    #[arg(long)]
+    wait: bool,
+    #[arg(long)]
+    fail: bool,
+}
+
+#[laravel::console::command(isolated, isolated_exit_code = 8)]
+impl Import {
+    fn isolatable_id(&self) -> u64 {
+        self.team
+    }
+
+    fn isolation_lock_expires_at(&self) -> Span {
+        15.minutes()
+    }
+
+    async fn handle(self, gate: Inject<ImportGate>, console: &mut Console) -> laravel::Result<()> {
+        if self.wait {
+            gate.started.notify_one();
+            gate.finish.notified().await;
+        }
+        if self.fail {
+            return Err(std::io::Error::other("import failed").into());
+        }
+        console.line("imported");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn isolated_runs_share_a_lock_by_team_until_expiry() -> laravel::Result<()> {
+    let app = configure()
+        .with_services(|services| {
+            services.instance(ImportGate::default());
+        })
+        .with_commands(|commands, _| {
+            commands.add::<Import>();
+        })
+        .create();
+    app.freeze_time();
+    let gate = app.resolve::<ImportGate>().await;
+    let mut first = app.command("users:import 42 --wait").into_future();
+    tokio::select! {
+        _ = gate.started.notified() => {},
+        result = &mut first => panic!("import exited early: {}", result.error_output()),
+    }
+    app.command("users:import 43").await.assert_output_contains("imported");
+    app.travel(899.seconds());
+    app.command("import 42")
+        .await
+        .assert_exit_code(8)
+        .assert_output_contains("The [users:import] command is already running.");
+    app.command("users:import 42 --isolated=9").await.assert_exit_code(9);
+    app.scope(async || {
+        let key = format!("framework{}command-users:import-42", std::path::MAIN_SEPARATOR);
+        let successor = laravel::cache::lock(&key, 15.minutes())?;
+        assert!(successor.is_locked().await?);
+        app.travel(1.second());
+        assert!(successor.acquire().await?);
+        gate.finish.notify_one();
+        first.await.assert_successful();
+        assert!(
+            successor.release().await?,
+            "the old run must not release its successor's lock"
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    app.command("users:import 42").await.assert_output_contains("imported");
+    app.command("users:import 42 --fail")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("import failed");
+    app.command("users:import 42").await.assert_output_contains("imported");
+    Ok(())
 }
 
 #[derive(clap::Parser)]
