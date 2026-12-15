@@ -16,6 +16,7 @@ Pass the same condition to `with_count_where` to count matching posts without lo
 
 ### Added
 
+* [Transaction observers](docs/database.md#observing-a-transaction) let you check whether a transaction or savepoint committed or rolled back, even if an after-commit callback fails.
 * [`context::on_finish` and `context::on_finish_for`](docs/context.md#finish-callbacks) let handlers and packages run async cleanup or flush buffered changes once a request, command, job, scheduled task, background task, or streamed response producer finishes. [#1183](https://github.com/laravel/rust-framework/pull/1183)
 * [`chunk_by_id` and `lazy_by_id`](docs/queries.md#chunking-and-streaming) now support UUID, ULID, and string keys. If a page ends with a NULL key, the stream returns an error instead of silently skipping the remaining rows.
 * [Conditional validation rules](docs/validation.md#conditional-rules) now match any value in an array, vector, or slice. You may pass enum variants directly, as in `required_if(status, [Status::Shipped, Status::Delivered])`. To keep comparing an entire array, use `required_if(ids, json!([1, 2]))`. [#1201](https://github.com/laravel/rust-framework/pull/1201)

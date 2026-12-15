@@ -23,6 +23,7 @@
 - [Transactions](#transactions)
     - [Handling deadlocks](#retrying-concurrency-failures)
     - [After-commit work](#after-commit-work-from-business-logic)
+    - [Observing a transaction](#observing-a-transaction)
     - [Managing a transaction yourself](#managing-a-transaction-yourself)
 - [Using multiple connections](#driver-neutral-connections)
     - [Scoped default connections](#scoped-default-connections)
@@ -884,6 +885,52 @@ When no transaction is active, the callback runs immediately. If the transaction
 The callback runs after the connection is released, so it may query the committed data. Its closure must own what it captures, which is why the example uses `async move`. If the callback fails, `db::transaction` returns an `AfterCommitError`, while the committed data remains saved.
 
 After-commit callbacks are held in memory, so they are lost if the process stops before they run. For durable follow-up work, [dispatch a queued job](queues.md) instead. Jobs dispatched inside a transaction automatically wait for the commit, and so do [events](events.md#database-transactions), except for listeners marked `at_dispatch`.
+
+<a name="observing-a-transaction"></a>
+### Observing a transaction
+
+To find out whether a transaction committed or rolled back, call `db::observe_transaction()` inside the transaction. For example, you may want to log the outcome of each order, even if an [after-commit callback](#after-commit-work-from-business-logic) fails. This function starts a [background task](tasks.md#managed-background-work) that waits for the transaction to finish:
+
+```rust
+use laravel::{db, task};
+
+pub fn log_order_outcome(order_id: i64) -> laravel::Result<()> {
+    let Some(observer) = db::observe_transaction() else {
+        return Ok(());
+    };
+
+    task::background(async move {
+        let outcome = observer.wait().await;
+
+        tracing::info!(order_id, ?outcome, "Order transaction finished");
+
+        Ok(())
+    })
+}
+```
+
+`db::observe_transaction()` returns `None` outside a transaction. If you're [managing the transaction yourself](#managing-a-transaction-yourself), call `transaction.observe()` to get an observer directly.
+
+If you restore a context after its savepoint ends, new observers and after-commit callbacks follow the transaction your queries join on that connection. Observers you created before the savepoint ended keep their original outcome.
+
+When you start a task with `task::spawn`, its observers and after-commit callbacks follow the transaction or savepoint that was open when you started the task. Opening a savepoint later in the parent task doesn't change which transaction the spawned task observes.
+
+`observer.wait().await` returns one of three `db::TransactionOutcome` values:
+
+- `Committed` means the outermost transaction committed, even if an after-commit callback later fails.
+- `RolledBack` means Laravel rolled back the transaction or savepoint. Dropping a transaction without committing it also rolls it back.
+- `Unknown` means Laravel couldn't tell whether the database committed. For example, the connection may have closed before the database replied, or MySQL may have reported a binary log error after committing your changes.
+
+If the outcome is `Unknown`, look up the order by a unique ID you assigned before starting the transaction. Use [`use_write_connection()`](#read-and-write-connections) so you don't read from a replica that may be behind. Even on the writer, the order may still be committing. Don't undo changes outside the database just because the query returned no rows.
+
+To check the outcome without waiting, call `observer.outcome()`. It returns `None` until Laravel knows the outcome. If you release a savepoint, its observer keeps waiting until the outermost transaction commits or an enclosing transaction rolls back.
+
+Don't call `wait().await` inside the transaction you're observing. The transaction can't finish until your closure returns. If Laravel [retries the closure](#retrying-concurrency-failures), the observer still reports the outcome of the original attempt. Laravel doesn't wait for your background task before retrying.
+
+> [!WARNING]
+> MySQL and MariaDB commit the transaction when you run statements such as `CREATE TABLE` or `TRUNCATE`. Keep these statements outside the transaction, or Laravel may report `RolledBack` even though the database kept your changes.
+>
+> If a stored procedure handles an error that rolls back the transaction, use `RESIGNAL` to pass the error back to Laravel. If the procedure returns successfully, Laravel may report `Committed` even though the database rolled back your changes.
 
 <a name="managing-a-transaction-yourself"></a>
 ### Managing a transaction yourself

@@ -30,6 +30,9 @@ enum Command {
     Ping {
         reply: oneshot::Sender<Result<(), DatabaseError>>,
     },
+    IsAutocommit {
+        reply: oneshot::Sender<Result<bool, DatabaseError>>,
+    },
     ExecuteSimple {
         sql: String,
         reply: oneshot::Sender<Result<DriverResult, DatabaseError>>,
@@ -176,6 +179,10 @@ impl SqliteConn {
 
     pub(crate) async fn ping(&mut self) -> Result<(), DatabaseError> {
         self.request(|reply| Command::Ping { reply }).await
+    }
+
+    pub(crate) async fn is_autocommit(&mut self) -> Result<bool, DatabaseError> {
+        self.request(|reply| Command::IsAutocommit { reply }).await
     }
 
     /// Closes the SQLite connection deterministically and waits for the worker thread to exit so
@@ -450,6 +457,9 @@ fn worker_loop(conn: Connection, rx: &mpsc::Receiver<Command>) {
         match command {
             Command::Ping { reply } => {
                 let _ = reply.send(conn.execute_batch("").map_err(map_rusqlite_error));
+            }
+            Command::IsAutocommit { reply } => {
+                let _ = reply.send(Ok(conn.is_autocommit()));
             }
             Command::ExecuteSimple { sql, reply } => {
                 let res = (|| {

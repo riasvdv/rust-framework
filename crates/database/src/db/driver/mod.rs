@@ -348,6 +348,24 @@ impl DriverConn {
         })
     }
 
+    pub(crate) fn transaction_active(&mut self) -> BoxFuture<'_, Result<bool, DatabaseError>> {
+        Box::pin(async move {
+            if self.is_closed() {
+                return Ok(false);
+            }
+            match self {
+                #[cfg(feature = "database-postgres")]
+                // SHOW fails in an aborted transaction without taking a snapshot that would
+                // prevent the caller from changing the isolation level.
+                Self::Postgres(conn) => conn.execute_simple("SHOW transaction_isolation").await.map(|_| true),
+                #[cfg(feature = "database-mysql")]
+                Self::MySql(conn) => conn.transaction_active().await,
+                #[cfg(feature = "database-sqlite")]
+                Self::Sqlite(conn) => Ok(!conn.is_autocommit().await?),
+            }
+        })
+    }
+
     pub(crate) fn close(self) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             match self {
